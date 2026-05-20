@@ -5,12 +5,16 @@
 // Usage:
 //
 //	openbao-host-unseal seal   --keys-file <plaintext.json> [--out /etc/openbao-unseal/keys.enc]
-//	openbao-host-unseal unseal [--in /etc/openbao-unseal/keys.enc] [--addr http://127.0.0.1:8200]
+//	openbao-host-unseal unseal [--in /etc/openbao-unseal/keys.enc] [--addr http://127.0.0.1:8200] [--watch 30s]
 //	openbao-host-unseal fingerprint
 //
 // Exit codes: 0=success, 1=user error, 2=decrypt failed (wrong host),
 //
 //	3=bao unreachable, 4=bao still sealed after submitting all shares.
+//
+// In --watch mode the process stays running and re-unseals whenever bao
+// becomes sealed (e.g. after a bao restart). Exit codes above only apply to
+// one-shot mode.
 package main
 
 import (
@@ -93,7 +97,8 @@ func unsealCmd(args []string) {
 	in := fs.String("in", "/etc/openbao-unseal/keys.enc", "input encrypted file")
 	addr := fs.String("addr", "http://127.0.0.1:8200", "OpenBao API address")
 	waitFor := fs.Duration("wait", 60*time.Second, "wait for bao API to become reachable")
-	exitIfUnsealed := fs.Bool("skip-if-unsealed", true, "exit 0 immediately if bao is already unsealed")
+	exitIfUnsealed := fs.Bool("skip-if-unsealed", true, "one-shot mode: exit 0 immediately if bao is already unsealed (ignored in --watch mode)")
+	watch := fs.Duration("watch", 0, "if >0, stay running and re-unseal whenever bao becomes sealed (recommended for sidecar deployments, e.g. 30s)")
 	_ = fs.Parse(args)
 
 	src := fingerprint.DefaultSources()
@@ -113,44 +118,136 @@ func unsealCmd(args []string) {
 	}
 
 	c := baoclient.New(*addr)
-	ctx, cancel := context.WithTimeout(context.Background(), *waitFor)
-	defer cancel()
-	if err := c.WaitForReachable(ctx, 2*time.Second); err != nil {
-		log.Printf("ERR: bao API not reachable at %s: %v", *addr, err)
-		os.Exit(3)
+
+	if *watch > 0 {
+		log.Printf("watch mode: polling %s every %s", *addr, *watch)
+		runWatch(c, p, *waitFor, *watch)
+		return // unreachable
 	}
 
-	status, err := c.SealStatus(context.Background())
-	if err != nil {
-		log.Fatalf("seal-status: %v", err)
-	}
-	if !status.Initialized {
+	// One-shot mode (legacy behaviour, exit codes apply).
+	res := tryUnseal(c, p, *waitFor)
+	switch {
+	case res.unreachable:
+		log.Printf("ERR: bao API not reachable at %s: %v", *addr, res.err)
+		os.Exit(3)
+	case res.notInitialized:
 		log.Fatal("bao not initialized — run `bao operator init` first")
-	}
-	if !status.Sealed {
+	case res.alreadyUnsealed:
 		if *exitIfUnsealed {
 			fmt.Println("bao already unsealed — nothing to do")
 			return
 		}
+		// Fall through to exit 4: legacy contract said exhaust shares.
+		log.Printf("ERR: bao already unsealed and --skip-if-unsealed=false; no shares submitted")
+		os.Exit(4)
+	case res.unsealed:
+		// success path — submission logs already emitted
+		return
+	case res.thresholdNotReached:
+		log.Printf("ERR: submitted %d shares but bao is still sealed (threshold=%d)", res.submitted, res.threshold)
+		os.Exit(4)
+	case res.err != nil:
+		log.Fatal(res.err)
+	}
+}
+
+// unsealResult describes the outcome of one tryUnseal call.
+type unsealResult struct {
+	unreachable         bool
+	notInitialized      bool
+	alreadyUnsealed     bool
+	unsealed            bool // we submitted shares and bao is now unsealed
+	thresholdNotReached bool
+	submitted           int
+	threshold           int
+	err                 error
+}
+
+// tryUnseal performs one wait→status→submit cycle. It never calls os.Exit;
+// the caller decides what to do with the result. Empty shares in the payload
+// are skipped with a warning rather than causing a hard failure (operators
+// sometimes seal with a threshold subset and pad with empties).
+func tryUnseal(c *baoclient.Client, p sealfile.Payload, waitFor time.Duration) unsealResult {
+	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	defer cancel()
+	if err := c.WaitForReachable(ctx, 2*time.Second); err != nil {
+		return unsealResult{unreachable: true, err: err}
+	}
+	status, err := c.SealStatus(context.Background())
+	if err != nil {
+		return unsealResult{err: fmt.Errorf("seal-status: %w", err)}
+	}
+	if !status.Initialized {
+		return unsealResult{notInitialized: true}
+	}
+	if !status.Sealed {
+		return unsealResult{alreadyUnsealed: true, threshold: status.T}
 	}
 
 	submitted := 0
-	for _, share := range p.UnsealKeys {
+	for i, share := range p.UnsealKeys {
+		if share == "" {
+			log.Printf("WARN: skipping empty share at index %d in keys.enc", i+1)
+			continue
+		}
 		s, err := c.Unseal(context.Background(), share)
 		if err != nil {
-			log.Fatalf("submit share %d: %v", submitted+1, err)
+			return unsealResult{
+				submitted: submitted,
+				threshold: status.T,
+				err:       fmt.Errorf("submit share %d: %w", submitted+1, err),
+			}
 		}
 		submitted++
 		fmt.Printf("submitted share %d/%d (progress=%d/%d sealed=%v)\n",
-			submitted, len(p.UnsealKeys), s.Progress, s.T, s.Sealed)
+			submitted, countNonEmpty(p.UnsealKeys), s.Progress, s.T, s.Sealed)
 		if !s.Sealed {
 			fmt.Println("bao unsealed successfully")
-			return
+			return unsealResult{unsealed: true, submitted: submitted, threshold: status.T}
 		}
 	}
+	return unsealResult{
+		thresholdNotReached: true,
+		submitted:           submitted,
+		threshold:           status.T,
+	}
+}
 
-	log.Printf("ERR: submitted %d shares but bao is still sealed (threshold=%d)", submitted, status.T)
-	os.Exit(4)
+func countNonEmpty(s []string) int {
+	n := 0
+	for _, x := range s {
+		if x != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// runWatch runs tryUnseal in a loop with `interval` between attempts. It
+// never returns. Errors are logged but do not crash the process — under a
+// k8s sidecar contract the operator wants the container to stay up and keep
+// trying, not crash-loop. SIGTERM (kubectl delete pod) terminates the
+// process via the default signal handler.
+func runWatch(c *baoclient.Client, p sealfile.Payload, waitFor, interval time.Duration) {
+	for {
+		res := tryUnseal(c, p, waitFor)
+		switch {
+		case res.unreachable:
+			log.Printf("watch: bao unreachable: %v", res.err)
+		case res.notInitialized:
+			log.Printf("watch: bao not initialized yet")
+		case res.alreadyUnsealed:
+			// no-op, expected steady state
+		case res.unsealed:
+			log.Printf("watch: bao was sealed, unsealed it (%d shares submitted)", res.submitted)
+		case res.thresholdNotReached:
+			log.Printf("watch: submitted %d shares but bao still sealed (threshold=%d)", res.submitted, res.threshold)
+		case res.err != nil:
+			log.Printf("watch: %v", res.err)
+		}
+		time.Sleep(interval)
+	}
 }
 
 func fpCmd(args []string) {
