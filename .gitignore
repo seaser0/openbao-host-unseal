@@ -1,0 +1,5 @@
+/dist/
+/bin/
+*.enc
+keys.json
+.env
