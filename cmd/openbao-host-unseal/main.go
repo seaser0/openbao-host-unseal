@@ -83,7 +83,10 @@ func sealCmd(args []string) {
 	if err != nil {
 		log.Fatalf("derive key: %v", err)
 	}
-	p.Fingerprint = fingerprint.Fingerprint(src)
+	p.Fingerprint, err = fingerprint.Fingerprint(src)
+	if err != nil {
+		log.Fatalf("fingerprint: %v", err)
+	}
 
 	if err := sealfile.Seal(*out, key, p); err != nil {
 		log.Fatalf("seal: %v", err)
@@ -106,15 +109,19 @@ func unsealCmd(args []string) {
 	if err != nil {
 		log.Fatalf("derive key: %v", err)
 	}
+	currentFP, err := fingerprint.Fingerprint(src)
+	if err != nil {
+		log.Fatalf("fingerprint: %v", err)
+	}
 
 	p, err := sealfile.Open(*in, key)
 	if err != nil {
 		log.Printf("ERR: %v", err)
-		log.Printf("HINT: host fingerprint changed? expected fp at seal-time vs current=%s", fingerprint.Fingerprint(src))
+		log.Printf("HINT: host fingerprint changed? expected fp at seal-time vs current=%s", currentFP)
 		os.Exit(2)
 	}
-	if p.Fingerprint != "" && p.Fingerprint != fingerprint.Fingerprint(src) {
-		log.Printf("WARN: host fingerprint at seal-time (%s) != current (%s) — decryption still succeeded, but host identity drifted", p.Fingerprint, fingerprint.Fingerprint(src))
+	if p.Fingerprint != "" && p.Fingerprint != currentFP {
+		log.Printf("WARN: host fingerprint at seal-time (%s) != current (%s) — decryption still succeeded, but host identity drifted", p.Fingerprint, currentFP)
 	}
 
 	c := baoclient.New(*addr)
@@ -252,5 +259,9 @@ func runWatch(c *baoclient.Client, p sealfile.Payload, waitFor, interval time.Du
 
 func fpCmd(args []string) {
 	src := fingerprint.DefaultSources()
-	fmt.Println(fingerprint.Fingerprint(src))
+	fp, err := fingerprint.Fingerprint(src)
+	if err != nil {
+		log.Fatalf("fingerprint: %v", err)
+	}
+	fmt.Println(fp)
 }
